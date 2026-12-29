@@ -1,37 +1,42 @@
 import argparse
-import re
-import subprocess
-import tempfile
-import uuid
-from pathlib import Path
+import sys
 
-from .generator import write_configuration
-from .validator import validate
+from .config import MODULES_DIR, OLLAMA_MODEL
+from .generator import generate
 from .github_pr import create_pr
+from .llm_client import OllamaClient
+from .module_discovery import discover_modules
+from .validator import validate
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Terraform IaC GitHub PR agent")
-    parser.add_argument("--target", default="Rupesh53/terraform-iac-agent")
-    parser.add_argument("--request", required=True)
+    parser = argparse.ArgumentParser(description="Local Ollama-powered Terraform IaC agent")
+    parser.add_argument("--request", required=True, help="Infrastructure request in plain English")
+    parser.add_argument("--target", help="GitHub repository, for example Rupesh53/terraform-iac-agent")
+    parser.add_argument("--no-pr", action="store_true", help="Generate and validate locally; do not create a GitHub PR")
     args = parser.parse_args()
 
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.target):
-        parser.error("--target must be OWNER/REPO")
+    print(f"Using Ollama model: {OLLAMA_MODEL}")
+    modules = discover_modules(MODULES_DIR)
+    print(f"Discovered {len(modules)} local Terraform module(s).")
+    output_dir, details = generate(args.request, modules, OllamaClient())
+    print(f"LLM summary: {details['summary']}")
+    print(f"Generated files: {', '.join(details['files'])}")
+    validate(output_dir)
+    print("Terraform validation passed.")
 
-    with tempfile.TemporaryDirectory(prefix="terraform-agent-") as tmp:
-        repo = Path(tmp) / "repo"
-        subprocess.run(["gh", "auth", "status"], check=True)
-        subprocess.run(["gh", "repo", "clone", args.target, str(repo)], check=True)
-
-        generated = write_configuration(repo, args.request)
-        validate(generated)
-
-        slug = re.sub(r"[^a-z0-9-]", "-", args.request.lower())[:24].strip("-")
-        branch = f"terraform-agent/{slug}-{uuid.uuid4().hex[:6]}"
-        url = create_pr(args.target, branch, args.request, repo)
-        print("Pull Request:", url)
+    if not args.no_pr:
+        if not args.target:
+            raise ValueError("--target is required unless --no-pr is used.")
+        create_pr(args.target, output_dir)
+        print("Pull request workflow completed. Review the PR; nothing was applied.")
+    else:
+        print(f"Generated configuration is available at: {output_dir.resolve()}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
